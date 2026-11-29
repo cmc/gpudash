@@ -1,0 +1,1011 @@
+#!/usr/bin/env python3
+"""gpudash - a full-screen console dashboard for the GPU workstation.
+
+Renders a live, auto-refreshing view of the NVIDIA GPUs (the star of the show),
+CPU cores, memory, disks and network using the `rich` library. Designed to sit on
+the physical console so system state is visible at a glance.
+
+Quit with `q` or Ctrl-C.
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from typing import Optional
+
+import psutil
+from rich.align import Align
+from rich.console import Console, Group
+from rich.layout import Layout
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+REFRESH_SECONDS = 1.0
+NVIDIA_SMI_TIMEOUT = 2.0
+
+# --------------------------------------------------------------------------- #
+# Small formatting helpers
+# --------------------------------------------------------------------------- #
+
+def _to_float(value: str) -> Optional[float]:
+    """Parse a numeric nvidia-smi field, tolerating 'N/A' / '[N/A]'."""
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int(value: str) -> Optional[int]:
+    f = _to_float(value)
+    return int(f) if f is not None else None
+
+
+def pct_color(pct: float, warn: float = 70.0, crit: float = 90.0) -> str:
+    if pct >= crit:
+        return "bold red"
+    if pct >= warn:
+        return "yellow"
+    return "green"
+
+
+def temp_color(temp: Optional[float]) -> str:
+    if temp is None:
+        return "grey58"
+    if temp >= 85:
+        return "bold red"
+    if temp >= 70:
+        return "yellow"
+    return "green"
+
+
+def make_bar(pct: Optional[float], width: int = 24, warn: float = 70.0, crit: float = 90.0) -> Text:
+    """A coloured unicode progress bar."""
+    if pct is None:
+        return Text("─" * width, style="grey37")
+    pct = max(0.0, min(100.0, float(pct)))
+    filled = int(round(width * pct / 100.0))
+    filled = min(filled, width)
+    bar = Text()
+    bar.append("█" * filled, style=pct_color(pct, warn, crit))
+    bar.append("░" * (width - filled), style="grey37")
+    return bar
+
+
+class Gauge:
+    """A coloured bar that expands to fill the available column width."""
+
+    def __init__(self, pct: Optional[float], warn: float = 70.0, crit: float = 90.0,
+                 min_width: int = 8):
+        self.pct = None if pct is None else max(0.0, min(100.0, float(pct)))
+        self.warn = warn
+        self.crit = crit
+        self.min_width = min_width
+
+    def __rich_measure__(self, console, options):
+        from rich.measure import Measurement
+        return Measurement(self.min_width, options.max_width)
+
+    def __rich_console__(self, console, options):
+        width = max(1, options.max_width)
+        if self.pct is None:
+            yield Text("─" * width, style="grey37")
+            return
+        filled = min(width, int(round(width * self.pct / 100.0)))
+        bar = Text()
+        bar.append("█" * filled, style=pct_color(self.pct, self.warn, self.crit))
+        bar.append("░" * (width - filled), style="grey37")
+        yield bar
+
+
+class Spark:
+    """A per-sample coloured sparkline that expands to fill the column width.
+
+    Shows the most recent ``width`` samples; each column is coloured by its own
+    value so spikes stand out even at a glance.
+    """
+
+    BLOCKS = "▁▂▃▄▅▆▇█"
+
+    def __init__(self, values, warn: float = 70.0, crit: float = 90.0):
+        self.values = values
+        self.warn = warn
+        self.crit = crit
+
+    def __rich_measure__(self, console, options):
+        from rich.measure import Measurement
+        return Measurement(8, options.max_width)
+
+    def __rich_console__(self, console, options):
+        width = max(1, options.max_width)
+        vals = list(self.values)[-width:]
+        out = Text()
+        pad = width - len(vals)
+        if pad > 0:
+            out.append("·" * pad, style="grey30")
+        levels = len(self.BLOCKS) - 1
+        for v in vals:
+            v = max(0.0, min(100.0, float(v)))
+            out.append(self.BLOCKS[int(round(v / 100.0 * levels))],
+                       style=pct_color(v, self.warn, self.crit))
+        yield out
+
+
+def human_bytes(num: float, suffix: str = "B") -> str:
+    for unit in ("", "K", "M", "G", "T", "P"):
+        if abs(num) < 1024.0:
+            return f"{num:5.1f}{unit}{suffix}"
+        num /= 1024.0
+    return f"{num:.1f}E{suffix}"
+
+
+def human_rate(bytes_per_sec: float) -> str:
+    return human_bytes(bytes_per_sec) + "/s"
+
+
+# --------------------------------------------------------------------------- #
+# GPU
+# --------------------------------------------------------------------------- #
+
+class GPUMonitor:
+    """Collects NVIDIA GPU stats via nvidia-smi.
+
+    ``get_gpu_info`` returns a list of per-GPU dicts, or ``None`` when no GPUs
+    are present / nvidia-smi is unavailable. Memory values are in MiB (as
+    reported by nvidia-smi with --nounits).
+    """
+
+    # Order matters: the first seven fields are the core, always-present set and
+    # are relied on by the test-suite. Extra fields are only appended, never
+    # reordered, so older/shorter output still parses correctly.
+    QUERY_FIELDS = (
+        "index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,"
+        "power.draw,power.limit,fan.speed,clocks.sm,utilization.memory,"
+        "clocks.mem,pstate,pcie.link.gen.current,pcie.link.width.current,"
+        "pcie.link.gen.max,pcie.link.width.max,uuid"
+    )
+
+    # Per-GPU rolling history of util% and VRAM% for the sparkline trends.
+    _history: dict = {}
+    HISTORY_MAX = 400
+
+    @staticmethod
+    def get_gpu_info() -> Optional[list[dict]]:
+        try:
+            result = subprocess.run(
+                ["nvidia-smi", f"--query-gpu={GPUMonitor.QUERY_FIELDS}",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=NVIDIA_SMI_TIMEOUT,
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            return None
+
+        if result.returncode != 0:
+            return None
+
+        output = (result.stdout or "").strip()
+        if not output:
+            return None
+
+        gpus: list[dict] = []
+        for line in output.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 7:
+                continue
+            gpu = {
+                "index": parts[0],
+                "name": parts[1],
+                "memory_used": _to_int(parts[2]) or 0,
+                "memory_total": _to_int(parts[3]) or 0,
+                "utilization": _to_int(parts[4]) or 0,
+                "temperature": _to_int(parts[5]) or 0,
+                "power": _to_float(parts[6]),
+            }
+            if len(parts) >= 8:
+                gpu["power_limit"] = _to_float(parts[7])
+            if len(parts) >= 9:
+                gpu["fan"] = _to_int(parts[8])
+            if len(parts) >= 10:
+                gpu["clock_sm"] = _to_int(parts[9])
+            if len(parts) >= 11:
+                gpu["mem_util"] = _to_int(parts[10])
+            if len(parts) >= 12:
+                gpu["clock_mem"] = _to_int(parts[11])
+            if len(parts) >= 13:
+                gpu["pstate"] = parts[12]
+            if len(parts) >= 14:
+                gpu["pcie_gen"] = _to_int(parts[13])
+            if len(parts) >= 15:
+                gpu["pcie_width"] = _to_int(parts[14])
+            if len(parts) >= 16:
+                gpu["pcie_gen_max"] = _to_int(parts[15])
+            if len(parts) >= 17:
+                gpu["pcie_width_max"] = _to_int(parts[16])
+            if len(parts) >= 18:
+                gpu["uuid"] = parts[17]
+            gpus.append(gpu)
+
+        return gpus or None
+
+    # Matches nvidia-smi's stderr complaint about a GPU it can no longer reach,
+    # e.g. "Unable to determine the device handle for GPU0: 0000:01:00.0: Unknown Error".
+    _FAIL_RE = re.compile(
+        r"Unable to determine the device handle for GPU\s*(\d+):\s*([0-9A-Fa-f:.]+):\s*(.+)")
+
+    @staticmethod
+    def get_failed_gpus() -> list:
+        """GPUs the driver enumerates but nvidia-smi can no longer talk to.
+
+        These never appear in the normal --query-gpu stdout, so we parse the
+        error lines nvidia-smi writes to stderr and surface them explicitly.
+        """
+        try:
+            result = subprocess.run(
+                ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+                capture_output=True, text=True, timeout=NVIDIA_SMI_TIMEOUT,
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            return []
+        stderr = result.stderr if isinstance(getattr(result, "stderr", None), str) else ""
+        failed = []
+        for m in GPUMonitor._FAIL_RE.finditer(stderr):
+            failed.append({
+                "index": m.group(1),
+                "pci": m.group(2),
+                "reason": m.group(3).strip(),
+            })
+        return failed
+
+    @staticmethod
+    def get_compute_apps() -> dict:
+        """Map GPU uuid -> list of {pid, name, mem} for processes using the GPU."""
+        try:
+            result = subprocess.run(
+                ["nvidia-smi",
+                 "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+                 "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=NVIDIA_SMI_TIMEOUT,
+            )
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            return {}
+        if result.returncode != 0:
+            return {}
+
+        apps: dict = {}
+        for line in (result.stdout or "").strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 4:
+                continue
+            uuid = parts[0]
+            pid = _to_int(parts[1])
+            mem = _to_int(parts[3])
+            if pid is None or mem is None:
+                continue
+            name = os.path.basename(parts[2]) or parts[2]
+            apps.setdefault(uuid, []).append({"pid": pid, "name": name, "mem": mem})
+        for procs in apps.values():
+            procs.sort(key=lambda p: p["mem"], reverse=True)
+        return apps
+
+    @staticmethod
+    def render() -> Panel:
+        gpus = GPUMonitor.get_gpu_info() or []
+        failed = GPUMonitor.get_failed_gpus()
+
+        if not gpus and not failed:
+            body: object = Align.center(
+                Text("no NVIDIA GPUs detected (nvidia-smi unavailable)", style="yellow"),
+                vertical="middle",
+            )
+            return Panel(body, title="[bold red]GPU[/bold red]", border_style="red")
+
+        apps = GPUMonitor.get_compute_apps()
+
+        # Merge healthy + failed GPUs, ordered by index, so a fault shows up in
+        # place rather than the card silently disappearing.
+        def _idx(item):
+            try:
+                return int(item[1]["index"])
+            except (KeyError, ValueError, TypeError):
+                return 999
+        entries = [("ok", g) for g in gpus] + [("err", f) for f in failed]
+        entries.sort(key=_idx)
+
+        # Wrap cards into a grid so each card stays wide and readable. With many
+        # GPUs a single row gets cramped, so cap columns per row (e.g. 4 GPUs
+        # render as a 2x2 grid rather than 1x4).
+        n = len(entries)
+        per_row = 1 if n == 1 else 2 if n <= 4 else 3 if n <= 9 else 4
+        # Multi-GPU boxes are stacked in rows, so use a compact card to keep all
+        # of them (and their processes) fully on screen.
+        compact = n > 2
+        cards = [
+            GPUMonitor._render_card(item, apps, compact=compact) if kind == "ok"
+            else GPUMonitor._render_error_card(item, compact=compact)
+            for kind, item in entries
+        ]
+
+        grid = Table.grid(expand=True, padding=(0 if compact else 1, 2))
+        for _ in range(per_row):
+            grid.add_column(ratio=1)
+        for i in range(0, len(cards), per_row):
+            row = cards[i:i + per_row]
+            row += [""] * (per_row - len(row))  # pad short final row
+            grid.add_row(*row)
+
+        border = "red" if failed else "bright_cyan"
+        title = ("[bold white on dark_red]  NVIDIA COMPUTE  [/bold white on dark_red]"
+                 if not failed else
+                 f"[bold white on red]  NVIDIA COMPUTE — {len(failed)} GPU FAULT  [/bold white on red]")
+        return Panel(
+            Align(grid, vertical="middle", width=None),
+            title=title, border_style=border, padding=(1, 2),
+        )
+
+    @staticmethod
+    def _render_error_card(err: dict, compact: bool = False) -> Panel:
+        idx = err.get("index", "?")
+        pci = err.get("pci", "?")
+        reason = err.get("reason", "unknown error")
+
+        body = Text()
+        body.append("⚠  DEVICE ERROR\n\n", style="bold red")
+        body.append("nvidia-smi cannot access this GPU\n", style="yellow")
+        body.append(f"PCI {pci}\n", style="grey85")
+        body.append(reason + "\n\n", style="grey70")
+        body.append("recovery: reboot the node", style="bold red")
+
+        title = Text()
+        title.append(f" {idx} ", style="bold white on red")
+        title.append("  GPU FAULT", style="bold red")
+        padding = (0, 2) if compact else (1, 2)
+        return Panel(Align.center(body, vertical="middle"), title=title,
+                     title_align="left", border_style="red", padding=padding)
+
+    @staticmethod
+    def _render_card(gpu: dict, apps: dict, compact: bool = False) -> Panel:
+        used = gpu["memory_used"] / 1024.0   # MiB -> GiB
+        total = gpu["memory_total"] / 1024.0
+        mem_pct = (used / total * 100.0) if total else 0.0
+        util = float(gpu["utilization"])
+        temp = gpu.get("temperature")
+        power = gpu.get("power")
+        power_limit = gpu.get("power_limit")
+        p_pct = (power / power_limit * 100.0) if (power and power_limit) else 0.0
+
+        # Record rolling history for the trend sparklines.
+        key = gpu.get("uuid") or gpu["index"]
+        hist = GPUMonitor._history.setdefault(key, {"util": [], "mem": []})
+        hist["util"].append(util)
+        hist["mem"].append(mem_pct)
+        for series in hist.values():
+            if len(series) > GPUMonitor.HISTORY_MAX:
+                del series[:-GPUMonitor.HISTORY_MAX]
+
+        # Full-width, stretching gauges.
+        bars = Table.grid(expand=True, padding=(0, 1))
+        bars.add_column(justify="right", width=5, style="bold grey85", no_wrap=True)
+        bars.add_column(ratio=1)
+        bars.add_column(justify="right", width=17, no_wrap=True)
+
+        bars.add_row("GPU", Gauge(util),
+                     Text(f"{util:4.0f} %", style="bold " + pct_color(util)))
+        bars.add_row("", Spark(hist["util"]), Text(""))
+        bars.add_row("VRAM", Gauge(mem_pct),
+                     Text(f"{used:5.1f}/{total:4.0f} GB", style="bold " + pct_color(mem_pct)))
+        if not compact:
+            bars.add_row("", Spark(hist["mem"]), Text(""))
+        if power is not None:
+            plim = f"/{power_limit:.0f}" if power_limit else ""
+            bars.add_row("PWR", Gauge(p_pct, warn=80, crit=95),
+                         Text(f"{power:4.0f}{plim} W", style="bold " + pct_color(p_pct, 80, 95)))
+
+        # Stats grid (labelled key/value pairs, four per line, spread out).
+        stats = Table.grid(expand=True, padding=(0, 1))
+        for _ in range(4):
+            stats.add_column(ratio=1, no_wrap=True)
+
+        def kv(label: str, value: str, style: str = "white") -> Text:
+            t = Text()
+            t.append(f"{label} ", style="grey62")
+            t.append(value, style=style)
+            return t
+
+        temp_txt = f"{temp}°C" if temp is not None else "--"
+        fan = gpu.get("fan")
+        fan_txt = f"{fan}%" if fan is not None else "n/a"
+        membw = gpu.get("mem_util")
+        membw_txt = f"{membw}%" if membw is not None else "--"
+
+        # PCIe: show current/max so an idle GPU that has downshifted its link
+        # (e.g. Blackwell dropping to gen1 x8 at P8 to save power) is obvious.
+        gc, gm = gpu.get("pcie_gen"), gpu.get("pcie_gen_max")
+        wc, wm = gpu.get("pcie_width"), gpu.get("pcie_width_max")
+        pcie = "--"
+        if gc:
+            g = f"gen{gc}/{gm}" if gm and gm != gc else f"gen{gc}"
+            w = ""
+            if wc:
+                w = f" x{wc}/{wm}" if wm and wm != wc else f" x{wc}"
+            pcie = g + w
+
+        stats.add_row(
+            kv("Temp", temp_txt, temp_color(temp)),
+            kv("Fan", fan_txt),
+            kv("MemBW", membw_txt, pct_color(float(membw)) if membw is not None else "grey58"),
+            kv("State", gpu.get("pstate", "--"), "magenta"),
+        )
+        stats.add_row(
+            kv("SM clk", f"{gpu['clock_sm']}MHz" if gpu.get("clock_sm") else "--", "cyan"),
+            kv("Mem clk", f"{gpu['clock_mem']}MHz" if gpu.get("clock_mem") else "--", "cyan"),
+            kv("Free", f"{total - used:.1f}GB", "green"),
+            kv("PCIe", pcie, "grey78"),
+        )
+
+        # Top processes using this GPU.
+        procs = apps.get(gpu.get("uuid", ""), [])
+        max_procs = 2 if compact else 5
+        proc_tab = Table.grid(expand=True, padding=(0, 1))
+        proc_tab.add_column(justify="right", style="grey62", no_wrap=True, width=8)   # pid
+        proc_tab.add_column(style="white", ratio=1, no_wrap=True)                     # name
+        proc_tab.add_column(justify="right", style="bold yellow", no_wrap=True, width=9)  # mem
+        if not compact:
+            proc_tab.add_row(Text("PID", style="bold grey58"),
+                             Text("PROCESS", style="bold grey58"),
+                             Text("VRAM", style="bold grey58"))
+        if procs:
+            for p in procs[:max_procs]:
+                proc_tab.add_row(str(p["pid"]), p["name"][:28], f"{p['mem']/1024:.1f}G")
+        else:
+            proc_tab.add_row("", Text("idle — no compute processes", style="grey50"), "")
+
+        title = Text()
+        title.append(f" {gpu['index']} ", style="bold black on bright_cyan")
+        title.append(f"  {gpu['name']}", style="bold white")
+
+        if compact:
+            body = Group(bars, stats, proc_tab)
+            padding = (0, 2)
+        else:
+            body = Group(bars, Text(""), stats, Text(""), proc_tab)
+            padding = (1, 2)
+        return Panel(body, title=title, title_align="left",
+                     border_style="bright_blue", padding=padding)
+
+
+# --------------------------------------------------------------------------- #
+# CPU
+# --------------------------------------------------------------------------- #
+
+class CPUMonitor:
+    def __init__(self) -> None:
+        self.model = self._read_model()
+        physical = psutil.cpu_count(logical=False) or 0
+        logical = psutil.cpu_count(logical=True) or 0
+        self.topology = f"{physical}C/{logical}T" if physical and logical else ""
+        # Prime the per-core counters so the first frame shows a real delta.
+        psutil.cpu_percent(percpu=True)
+
+    @staticmethod
+    def _read_model() -> str:
+        try:
+            with open("/proc/cpuinfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.lower().startswith("model name"):
+                        return line.split(":", 1)[1].strip()
+        except OSError:
+            pass
+        return "CPU"
+
+    def render(self) -> Panel:
+        per_core = psutil.cpu_percent(percpu=True)
+        overall = sum(per_core) / len(per_core) if per_core else 0.0
+        try:
+            load1, load5, load15 = os.getloadavg()
+        except (OSError, AttributeError):
+            load1 = load5 = load15 = 0.0
+
+        header = Text()
+        header.append_text(make_bar(overall, width=30))
+        header.append(f"  {overall:5.1f}%", style=pct_color(overall))
+        header.append(f"   load {load1:.2f} {load5:.2f} {load15:.2f}",
+                      style="grey70")
+
+        n = len(per_core)
+        if n > 32:
+            core_view = self._heatmap(per_core)
+        else:
+            core_view = self._core_bars(per_core)
+
+        topo = f" [grey62]· {self.topology}[/grey62]" if self.topology else ""
+        body = Group(header, Text(""), core_view)
+        return Panel(
+            body,
+            title=f"[bold cyan]CPU[/bold cyan] [grey58]{self.model}[/grey58]{topo}",
+            title_align="left", border_style="cyan", padding=(0, 1),
+        )
+
+    @staticmethod
+    def _core_bars(per_core) -> Table:
+        """Labelled per-core bars, for machines with a modest core count."""
+        n = len(per_core)
+        cols = 4 if n >= 16 else 2 if n >= 4 else 1
+        rows = (n + cols - 1) // cols
+
+        grid = Table.grid(expand=True, padding=(0, 2))
+        for _ in range(cols):
+            grid.add_column(ratio=1)
+
+        cells = []
+        for i, val in enumerate(per_core):
+            cell = Text()
+            cell.append(f"{i:>2} ", style="grey58")
+            cell.append_text(make_bar(val, width=10))
+            cell.append(f" {val:3.0f}%", style=pct_color(val))
+            cells.append(cell)
+        while len(cells) < rows * cols:
+            cells.append(None)
+
+        for r in range(rows):
+            row_cells = []
+            for c in range(cols):
+                idx = c * rows + r
+                row_cells.append(cells[idx] if idx < len(cells) and cells[idx] else Text(""))
+            grid.add_row(*row_cells)
+        return grid
+
+    @staticmethod
+    def _heatmap(per_core, per_row: int = 32) -> Group:
+        """Compact one-glyph-per-thread heatmap for high-core-count machines.
+
+        Each thread is a block whose height and colour encode its load, so the
+        overall busy/idle pattern of dozens of threads is readable at a glance.
+        One ``Text`` per row: rich's SVG export keeps embedded newlines on a
+        single baseline, which would stack the rows on top of each other.
+        """
+        blocks = Spark.BLOCKS  # "▁▂▃▄▅▆▇█"
+        levels = len(blocks) - 1
+        lines: list[Text] = []
+        line = Text()
+        for i, val in enumerate(per_core):
+            if i and i % per_row == 0:
+                lines.append(line)
+                line = Text()
+            elif i and i % 8 == 0:
+                line.append(" ")
+            v = max(0.0, min(100.0, float(val)))
+            glyph = blocks[int(round(v / 100.0 * levels))]
+            if v < 5:
+                style = "grey35"
+            elif v < 50:
+                style = "green"
+            elif v < 80:
+                style = "yellow"
+            else:
+                style = "bold red"
+            line.append(glyph, style=style)
+        if line.cell_len:
+            lines.append(line)
+        return Group(*lines)
+
+
+# --------------------------------------------------------------------------- #
+# Memory
+# --------------------------------------------------------------------------- #
+
+class MemoryMonitor:
+    @staticmethod
+    def render() -> Panel:
+        mem = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        gib = 1024 ** 3
+
+        t = Table.grid(padding=(0, 1))
+        t.add_column(justify="right", style="grey70", no_wrap=True)
+        t.add_column(no_wrap=True)
+
+        ram = Text()
+        ram.append_text(make_bar(mem.percent, width=20))
+        ram.append(f"  {mem.used/gib:5.1f}/{mem.total/gib:4.0f}G ({mem.percent:3.0f}%)",
+                   style=pct_color(mem.percent))
+        t.add_row("RAM", ram)
+
+        sw = Text()
+        sw.append_text(make_bar(swap.percent, width=20))
+        sw.append(f"  {swap.used/gib:5.1f}/{swap.total/gib:4.0f}G ({swap.percent:3.0f}%)",
+                  style=pct_color(swap.percent))
+        t.add_row("Swap", sw)
+
+        detail = Text()
+        detail.append(f"avail {mem.available/gib:.1f}G", style="green")
+        cached = getattr(mem, "cached", 0)
+        buffers = getattr(mem, "buffers", 0)
+        detail.append(f"   cache {cached/gib:.1f}G", style="grey70")
+        detail.append(f"   buf {buffers/gib:.1f}G", style="grey70")
+
+        return Panel(Group(t, Text(""), detail),
+                     title="[bold cyan]Memory[/bold cyan]", title_align="left",
+                     border_style="cyan", padding=(0, 1))
+
+
+# --------------------------------------------------------------------------- #
+# Disk
+# --------------------------------------------------------------------------- #
+
+class DiskMonitor:
+    def __init__(self) -> None:
+        self._prev_io = None
+        self._prev_time = None
+
+    def render(self) -> Panel:
+        gib = 1024 ** 3
+        table = Table.grid(expand=True, padding=(0, 1))
+        table.add_column(style="white", no_wrap=True)          # mount
+        table.add_column(no_wrap=True)                          # bar
+        table.add_column(justify="right", style="grey70", no_wrap=True)  # sizes
+
+        seen = set()
+        for part in psutil.disk_partitions(all=False):
+            if part.mountpoint in seen:
+                continue
+            seen.add(part.mountpoint)
+            try:
+                usage = psutil.disk_usage(part.mountpoint)
+            except (PermissionError, OSError):
+                continue
+            pct = usage.percent
+            mp = part.mountpoint if len(part.mountpoint) <= 16 else part.mountpoint[:15] + "…"
+            bar = make_bar(pct, width=18, warn=80, crit=92)
+            sizes = Text(f"{usage.used/gib:5.0f}/{usage.total/gib:4.0f}G {pct:3.0f}%",
+                         style=pct_color(pct, 80, 92))
+            table.add_row(mp, bar, sizes)
+
+        io_line = self._io_line()
+        body = Group(table, Text(""), io_line) if io_line else table
+        return Panel(body, title="[bold cyan]Disks[/bold cyan]", title_align="left",
+                     border_style="cyan", padding=(0, 1))
+
+    def _io_line(self) -> Optional[Text]:
+        io = psutil.disk_io_counters()
+        if not io:
+            return None
+        now = time.monotonic()
+        line = None
+        if self._prev_io is not None and self._prev_time is not None:
+            dt = now - self._prev_time
+            if dt > 0:
+                rd = (io.read_bytes - self._prev_io.read_bytes) / dt
+                wr = (io.write_bytes - self._prev_io.write_bytes) / dt
+                line = Text()
+                line.append("read ", style="grey70")
+                line.append(human_rate(rd), style="green")
+                line.append("   write ", style="grey70")
+                line.append(human_rate(wr), style="magenta")
+        self._prev_io = io
+        self._prev_time = now
+        return line
+
+
+# --------------------------------------------------------------------------- #
+# Network
+# --------------------------------------------------------------------------- #
+
+class NetworkMonitor:
+    def __init__(self) -> None:
+        self._prev = None
+        self._prev_time = None
+
+    def render(self) -> Panel:
+        gib = 1024 ** 3
+        io = psutil.net_io_counters()
+        now = time.monotonic()
+
+        rate = Text()
+        if self._prev is not None and self._prev_time is not None:
+            dt = now - self._prev_time
+            if dt > 0:
+                rx = (io.bytes_recv - self._prev.bytes_recv) / dt
+                tx = (io.bytes_sent - self._prev.bytes_sent) / dt
+                rate.append("↓ ", style="bold green")
+                rate.append(human_rate(rx), style="green")
+                rate.append("    ↑ ", style="bold magenta")
+                rate.append(human_rate(tx), style="magenta")
+        else:
+            rate.append("measuring…", style="grey58")
+        self._prev = io
+        self._prev_time = now
+
+        totals = Text()
+        totals.append(f"total ↓ {io.bytes_recv/gib:.2f}G", style="grey70")
+        totals.append(f"   ↑ {io.bytes_sent/gib:.2f}G", style="grey70")
+
+        ifaces = Text()
+        try:
+            stats = psutil.net_if_stats()
+            up = [f"{name} {s.speed}Mb" if s.speed else name
+                  for name, s in stats.items() if s.isup and name != "lo"]
+            if up:
+                ifaces.append("up: " + "  ".join(up[:4]), style="cyan")
+        except Exception:
+            pass
+
+        return Panel(Group(rate, Text(""), totals, ifaces),
+                     title="[bold cyan]Network[/bold cyan]", title_align="left",
+                     border_style="cyan", padding=(0, 1))
+
+
+# --------------------------------------------------------------------------- #
+# Header / footer
+# --------------------------------------------------------------------------- #
+
+def render_header() -> Panel:
+    # GPUDASH_HOST lets a screenshot or a container label the machine without
+    # renaming it; the real hostname is the default.
+    hostname = os.environ.get("GPUDASH_HOST") or os.uname().nodename
+    now = datetime.now()
+    boot = datetime.fromtimestamp(psutil.boot_time())
+    up = now - boot
+    days, rem = up.days, up.seconds
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+
+    left = Text()
+    left.append(" GPUDASH ", style="bold white on dark_red")
+    left.append(f"  {hostname}", style="bold cyan")
+
+    right = Text()
+    right.append(f"up {days}d {hours}h {minutes}m", style="grey70")
+    right.append("    ")
+    right.append(now.strftime("%Y-%m-%d %H:%M:%S"), style="bold white")
+
+    grid = Table.grid(expand=True)
+    grid.add_column(justify="left")
+    grid.add_column(justify="right")
+    grid.add_row(left, right)
+    return Panel(grid, border_style="dark_red", padding=(0, 1))
+
+
+def render_footer() -> Text:
+    return Text.from_markup(
+        " [bold]q[/bold] quit   [bold]Ctrl-C[/bold] quit   "
+        "refresh every %.0fs   auto-reloads on update" % REFRESH_SECONDS,
+        style="grey58",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Live self-reload: re-exec the process when its own source file changes, so a
+# console session always runs the latest deployed code without manual restart.
+# --------------------------------------------------------------------------- #
+
+def _source_path() -> str:
+    return os.path.abspath(__file__)
+
+
+def _source_mtime() -> float:
+    try:
+        return os.path.getmtime(_source_path())
+    except OSError:
+        return 0.0
+
+
+def _source_is_valid() -> bool:
+    """Guard against re-exec'ing a half-written file (e.g. mid-scp)."""
+    try:
+        with open(_source_path(), "r", encoding="utf-8") as fh:
+            compile(fh.read(), _source_path(), "exec")
+        return True
+    except (OSError, SyntaxError, ValueError):
+        return False
+
+
+def _reexec_self() -> None:
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os.execv(sys.executable, [sys.executable, _source_path()])
+
+
+# --------------------------------------------------------------------------- #
+# Dashboard
+# --------------------------------------------------------------------------- #
+
+class Dashboard:
+    def __init__(self) -> None:
+        self.cpu = CPUMonitor()
+        self.mem = MemoryMonitor()
+        self.disk = DiskMonitor()
+        self.net = NetworkMonitor()
+
+    def _layout(self) -> Layout:
+        root = Layout()
+        # The GPU section is the star: it gets the lion's share of the screen.
+        root.split_column(
+            Layout(name="header", size=3),
+            Layout(name="gpu", ratio=3),
+            Layout(name="sys", ratio=1),
+            Layout(name="io", ratio=1),
+            Layout(name="footer", size=1),
+        )
+        root["sys"].split_row(Layout(name="cpu", ratio=3), Layout(name="mem", ratio=2))
+        root["io"].split_row(Layout(name="disk", ratio=1), Layout(name="net", ratio=1))
+
+        root["header"].update(render_header())
+        root["gpu"].update(GPUMonitor.render())
+        root["cpu"].update(self.cpu.render())
+        root["mem"].update(self.mem.render())
+        root["disk"].update(self.disk.render())
+        root["net"].update(self.net.render())
+        root["footer"].update(Align.center(render_footer()))
+        return root
+
+    def run(self) -> None:
+        # A signal handler must be async-signal-safe: it may interrupt the main
+        # thread while it holds a lock, so it must NOT touch locking primitives
+        # (e.g. threading.Event.set, which deadlocks). It only flips a plain
+        # attribute here. The key-listener thread uses an Event, which is safe
+        # because it runs in its own thread rather than in a signal handler.
+        self._stop = False
+        self._reexec = False
+
+        def _handle_signal(signum, frame):
+            self._stop = True
+
+        signal.signal(signal.SIGINT, _handle_signal)
+        try:
+            signal.signal(signal.SIGTERM, _handle_signal)
+        except (ValueError, OSError):
+            pass
+
+        # Central terminal setup so cooked mode is always restored -- including
+        # right before a live-reload re-exec.
+        fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        old_attrs = None
+        if fd is not None:
+            try:
+                import termios
+                import tty
+                old_attrs = termios.tcgetattr(fd)
+                tty.setcbreak(fd)
+            except Exception:
+                old_attrs = None
+
+        key_stop = threading.Event()
+        listener = threading.Thread(target=_key_listener, args=(key_stop,), daemon=True)
+        listener.start()
+
+        def should_stop() -> bool:
+            return self._stop or key_stop.is_set()
+
+        src_mtime = _source_mtime()
+        reload_enabled = os.environ.get("GODMON_NO_RELOAD", "").lower() not in ("1", "true", "yes")
+
+        try:
+            with Live(self._layout(), screen=True, refresh_per_second=4,
+                      redirect_stderr=False) as live:
+                while not should_stop():
+                    live.update(self._layout())
+
+                    if reload_enabled and _source_mtime() > src_mtime + 0.001:
+                        # Let an in-progress write (e.g. scp) settle, then only
+                        # re-exec if the file is stable and valid Python.
+                        candidate = _source_mtime()
+                        time.sleep(0.4)
+                        if _source_mtime() == candidate and _source_is_valid():
+                            self._reexec = True
+                            break
+                        src_mtime = _source_mtime()
+
+                    # Poll in short slices so q / Ctrl-C are near-instant.
+                    slices = max(1, int(REFRESH_SECONDS / 0.1))
+                    for _ in range(slices):
+                        if should_stop() or self._reexec:
+                            break
+                        time.sleep(0.1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self._stop = True
+            key_stop.set()
+            listener.join(timeout=0.5)
+            if fd is not None and old_attrs is not None:
+                try:
+                    import termios
+                    termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+                except Exception:
+                    pass
+
+        if self._reexec:
+            _reexec_self()
+
+
+def _key_listener(stop: threading.Event) -> None:
+    """Set the stop event when the user presses q. No-op without a TTY.
+
+    The terminal is already in cbreak mode (set centrally in Dashboard.run),
+    so this only needs to read single keypresses.
+    """
+    if not sys.stdin.isatty():
+        return
+    while not stop.is_set():
+        try:
+            r, _, _ = select.select([sys.stdin], [], [], 0.25)
+        except (OSError, ValueError):
+            return
+        if r:
+            try:
+                ch = sys.stdin.read(1)
+            except (OSError, ValueError):
+                return
+            if ch in ("q", "Q"):
+                stop.set()
+                return
+
+
+def export_frame(path: str, width: int = 160, height: int = 48) -> None:
+    """Render one live frame and save it as SVG.
+
+    Used for the README screenshot: the monitors poll for real, the sparkline
+    history is filled from those polls, and ``rich`` writes the frame as a
+    vector image instead of us photographing a terminal.
+    """
+    GPUMonitor._history.clear()
+    dashboard = Dashboard()
+    layout = dashboard._layout()
+    for _ in range(12):
+        time.sleep(0.15)
+        layout = dashboard._layout()
+
+    console = Console(
+        record=True,
+        width=width,
+        height=height,
+        force_terminal=True,
+        color_system="truecolor",
+        file=io.StringIO(),
+    )
+    console.print(layout)
+    console.save_svg(path, title="gpudash")
+    print(f"wrote {path}")
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    parser = argparse.ArgumentParser(
+        prog="gpudash",
+        description="Full-screen console dashboard for NVIDIA GPUs and the host.",
+    )
+    parser.add_argument(
+        "--export",
+        metavar="PATH",
+        help="write one live frame as an SVG image and exit",
+    )
+    parser.add_argument("--width", type=int, default=160, help="export width in columns")
+    parser.add_argument("--height", type=int, default=48, help="export height in rows")
+    args = parser.parse_args(argv)
+
+    if args.export:
+        export_frame(args.export, args.width, args.height)
+        return
+
+    if shutil.get_terminal_size((0, 0)).columns == 0:
+        print("gpudash needs a real terminal (a TTY).", file=sys.stderr)
+        sys.exit(1)
+    Dashboard().run()
+
+
+if __name__ == "__main__":
+    main()

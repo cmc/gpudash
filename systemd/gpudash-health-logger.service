@@ -1,0 +1,13 @@
+[Unit]
+Description=NVIDIA GPU health/error logger (Xid/AER + periodic status)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/gpudash/tools/gpu_health_logger.py
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
