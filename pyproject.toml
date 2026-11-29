@@ -7,7 +7,7 @@ name = "gpudash"
 version = "0.1.0"
 description = "Full-screen terminal dashboard for NVIDIA GPUs and the machine they live in"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
     "rich>=13.0",

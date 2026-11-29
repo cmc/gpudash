@@ -30,7 +30,7 @@ visible from across the room.
 
 ## Requirements
 
-- Python 3.9+
+- Python 3.10+
 - `rich` and `psutil`
 - `nvidia-smi` in `PATH` for the GPU panel; without it the panel says
   "no NVIDIA GPUs detected" and the rest still works
