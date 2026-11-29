@@ -34,6 +34,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+import gpujobs
+
 REFRESH_SECONDS = 1.0
 NVIDIA_SMI_TIMEOUT = 2.0
 
@@ -301,7 +303,7 @@ class GPUMonitor:
         return apps
 
     @staticmethod
-    def render() -> Panel:
+    def render(labels: Optional[dict] = None) -> Panel:
         gpus = GPUMonitor.get_gpu_info() or []
         failed = GPUMonitor.get_failed_gpus()
 
@@ -333,7 +335,8 @@ class GPUMonitor:
         # of them (and their processes) fully on screen.
         compact = n > 2
         cards = [
-            GPUMonitor._render_card(item, apps, compact=compact) if kind == "ok"
+            GPUMonitor._render_card(item, apps, compact=compact, labels=labels)
+            if kind == "ok"
             else GPUMonitor._render_error_card(item, compact=compact)
             for kind, item in entries
         ]
@@ -376,7 +379,8 @@ class GPUMonitor:
                      title_align="left", border_style="red", padding=padding)
 
     @staticmethod
-    def _render_card(gpu: dict, apps: dict, compact: bool = False) -> Panel:
+    def _render_card(gpu: dict, apps: dict, compact: bool = False,
+                     labels: Optional[dict] = None) -> Panel:
         used = gpu["memory_used"] / 1024.0   # MiB -> GiB
         total = gpu["memory_total"] / 1024.0
         mem_pct = (used / total * 100.0) if total else 0.0
@@ -468,7 +472,10 @@ class GPUMonitor:
                              Text("VRAM", style="bold grey58"))
         if procs:
             for p in procs[:max_procs]:
-                proc_tab.add_row(str(p["pid"]), p["name"][:28], f"{p['mem']/1024:.1f}G")
+                # Name the model when the process belongs to a known job.
+                model = (labels or {}).get(p["pid"])
+                name = Text(model, style="bold bright_cyan") if model else p["name"][:28]
+                proc_tab.add_row(str(p["pid"]), name, f"{p['mem']/1024:.1f}G")
         else:
             proc_tab.add_row("", Text("idle — no compute processes", style="grey50"), "")
 
@@ -487,11 +494,162 @@ class GPUMonitor:
 
 
 # --------------------------------------------------------------------------- #
+# Jobs: one row per model / process holding GPUs
+# --------------------------------------------------------------------------- #
+
+DASH = "—"
+
+
+def fmt_reqs(stats: dict) -> str:
+    """Requests in flight: "3 +1 q" (vLLM) or "2 / 4" busy slots (llama.cpp)."""
+    running = stats.get("running")
+    if running is None:
+        return DASH
+    out = f"{running} / {stats['slots']}" if stats.get("slots") else str(running)
+    if stats.get("waiting"):
+        out += f" +{stats['waiting']} q"
+    return out
+
+
+def fmt_rate(value: Optional[float]) -> str:
+    if value is None:
+        return DASH
+    if value >= 1000:
+        return f"{value / 1000:.1f}k"
+    if value >= 10 or value == 0:
+        return f"{value:.0f}"
+    return f"{value:.1f}"
+
+
+def jobs_panel_height(rows: list) -> int:
+    """Lines the Jobs panel needs: borders, header and one line per job."""
+    return len(rows) + 3 if rows else 0
+
+
+def render_jobs(rows: list, now: Optional[float] = None) -> Optional[Panel]:
+    """The Jobs panel, or None when nothing is holding a GPU.
+
+    ``rows`` is ``JobTracker.snapshot()``: ``[(Job, stats, out-tok/s history)]``.
+    """
+    if not rows:
+        return None
+    now = time.time() if now is None else now
+
+    table = Table.grid(expand=True, padding=(0, 2))
+    table.add_column(ratio=3, no_wrap=True, overflow="ellipsis")    # model
+    table.add_column(no_wrap=True)                                  # engine
+    table.add_column(ratio=2, no_wrap=True, overflow="ellipsis")    # owner
+    table.add_column(no_wrap=True)                                  # gpus
+    table.add_column(justify="right", no_wrap=True)                 # uptime
+    table.add_column(justify="right", no_wrap=True)                 # reqs
+    table.add_column(justify="right", no_wrap=True)                 # in tok/s
+    table.add_column(justify="right", no_wrap=True)                 # out tok/s
+    table.add_column(width=16, no_wrap=True)                        # trend
+    table.add_column(justify="right", no_wrap=True)                 # ttft
+    table.add_column(justify="right", no_wrap=True)                 # kv
+    table.add_column(justify="right", no_wrap=True)                 # errors
+
+    head = "bold grey58"
+    table.add_row(*(Text(h, style=head) for h in (
+        "MODEL", "ENGINE", "OWNER", "GPUS", "UP", "REQS", "IN tok/s", "OUT tok/s",
+        "TREND", "TTFT", "KV", "ERR")))
+
+    for job, stats, history in rows:
+        uptime = gpujobs.format_uptime(now - job.started if job.started else None)
+        cells = [
+            Text(job.model, style="bold bright_cyan"),
+            Text(job.engine, style="white" if job.engine != "process" else "grey58"),
+            Text(job.owner or DASH, style="grey70"),
+            Text(gpujobs.format_gpus(job.gpus), style="bold white"),
+            Text(uptime, style="grey70"),
+        ]
+        if job.port is None:
+            # An ordinary process: there is no serving endpoint to ask.
+            cells += [Text("")] * 7
+        elif not stats.get("available"):
+            cells += [Text("no stats", style="yellow")] + [Text("")] * 6
+        else:
+            running = stats.get("running") or 0
+            ttft = stats.get("ttft")
+            kv = stats.get("kv_pct")
+            errors = stats.get("errors")
+            max_tps = max(history) if history else 0.0
+            trend = Spark([v / max_tps * 100.0 if max_tps else 0.0 for v in history],
+                          warn=101.0, crit=101.0)
+            cells += [
+                Text(fmt_reqs(stats), style="bold green" if running else "grey58"),
+                Text(fmt_rate(stats.get("in_tps")), style="cyan"),
+                Text(fmt_rate(stats.get("out_tps")), style="bold green"),
+                trend,
+                Text(f"{ttft:.2f}s" if ttft is not None else DASH, style="white"),
+                Text(f"{kv:.0f}%" if kv is not None else DASH,
+                     style=pct_color(kv) if kv is not None else "grey58"),
+                Text(str(errors) if errors is not None else DASH,
+                     style="bold red" if errors else "grey58"),
+            ]
+        table.add_row(*cells)
+
+    return Panel(table, title="[bold cyan]Jobs[/bold cyan]", title_align="left",
+                 border_style="cyan", padding=(0, 1))
+
+
+# --------------------------------------------------------------------------- #
 # CPU
 # --------------------------------------------------------------------------- #
 
+CPU_TEMP_WARN = 80.0
+CPU_TEMP_CRIT = 90.0
+CPU_TEMP_HISTORY = 24
+
+
+def cpu_temp_color(temp: float) -> str:
+    if temp >= CPU_TEMP_CRIT:
+        return "bold red"
+    if temp >= CPU_TEMP_WARN:
+        return "yellow"
+    return "green"
+
+
+def _plausible(temp) -> bool:
+    return temp is not None and 0.0 < temp < 150.0
+
+
+def pick_cpu_temp(sensors: dict) -> Optional[float]:
+    """The CPU temperature from ``psutil.sensors_temperatures()`` output.
+
+    AMD reports one control temperature (Tctl); Intel reports one per package.
+    Some boards only expose it through their embedded controller.
+    """
+    def readings(chip, *labels):
+        return [r.current for r in sensors.get(chip, [])
+                if _plausible(r.current)
+                and (not labels or any((r.label or "").startswith(l) for l in labels))]
+
+    for chip, labels in (("k10temp", ("Tctl",)), ("k10temp", ("Tdie",)),
+                         ("zenpower", ("Tdie", "Tctl")), ("coretemp", ("Package",)),
+                         ("cpu_thermal", ())):
+        found = readings(chip, *labels)
+        if found:
+            return max(found)
+    board = [r.current for rows in sensors.values() for r in rows
+             if _plausible(r.current) and (r.label or "").upper().startswith("CPU")]
+    return max(board) if board else None
+
+
+def pick_vrm_temps(sensors: dict) -> list:
+    return [r.current for rows in sensors.values() for r in rows
+            if _plausible(r.current) and (r.label or "").upper().startswith("VRM")]
+
+
+def _read_sensors() -> dict:
+    reader = getattr(psutil, "sensors_temperatures", None)  # absent on macOS
+    return reader() if reader else {}
+
+
 class CPUMonitor:
-    def __init__(self) -> None:
+    def __init__(self, read_sensors=_read_sensors) -> None:
+        self._read_sensors = read_sensors
+        self._temp_history: list = []
         self.model = self._read_model()
         physical = psutil.cpu_count(logical=False) or 0
         logical = psutil.cpu_count(logical=True) or 0
@@ -523,6 +681,7 @@ class CPUMonitor:
         header.append(f"  {overall:5.1f}%", style=pct_color(overall))
         header.append(f"   load {load1:.2f} {load5:.2f} {load15:.2f}",
                       style="grey70")
+        header.append_text(self._temperature_text())
 
         n = len(per_core)
         if n > 32:
@@ -537,6 +696,32 @@ class CPUMonitor:
             title=f"[bold cyan]CPU[/bold cyan] [grey58]{self.model}[/grey58]{topo}",
             title_align="left", border_style="cyan", padding=(0, 1),
         )
+
+    def _temperature_text(self) -> Text:
+        """"   55°C ▂▃▃▄   VRM 39° 41°", or nothing when no sensor answers."""
+        out = Text()
+        try:
+            sensors = self._read_sensors() or {}
+        except Exception:  # noqa: BLE001 - a flaky sensor must not break the panel
+            return out
+        temp = pick_cpu_temp(sensors)
+        if temp is None:
+            return out
+        self._temp_history.append(temp)
+        del self._temp_history[:-CPU_TEMP_HISTORY]
+        out.append(f"   {temp:.0f}°C ", style="bold " + cpu_temp_color(temp))
+        # Trend over a fixed 30-100 °C scale, so the height means the same thing
+        # from one minute to the next.
+        blocks = Spark.BLOCKS
+        for value in self._temp_history:
+            level = max(0.0, min(1.0, (value - 30.0) / 70.0))
+            out.append(blocks[int(round(level * (len(blocks) - 1)))],
+                       style=cpu_temp_color(value))
+        vrms = pick_vrm_temps(sensors)
+        if vrms:
+            out.append("   VRM " + " ".join(f"{v:.0f}°" for v in vrms),
+                       style=cpu_temp_color(max(vrms)))
+        return out
 
     @staticmethod
     def _core_bars(per_core) -> Table:
@@ -795,18 +980,27 @@ def _source_path() -> str:
     return os.path.abspath(__file__)
 
 
+def _source_files() -> list:
+    """Every file whose change should restart the dashboard."""
+    return [_source_path(), os.path.abspath(gpujobs.__file__)]
+
+
 def _source_mtime() -> float:
-    try:
-        return os.path.getmtime(_source_path())
-    except OSError:
-        return 0.0
+    newest = 0.0
+    for path in _source_files():
+        try:
+            newest = max(newest, os.path.getmtime(path))
+        except OSError:
+            pass
+    return newest
 
 
 def _source_is_valid() -> bool:
-    """Guard against re-exec'ing a half-written file (e.g. mid-scp)."""
+    """Guard against re-exec'ing a half-written file (e.g. mid-scp or mid-pull)."""
     try:
-        with open(_source_path(), "r", encoding="utf-8") as fh:
-            compile(fh.read(), _source_path(), "exec")
+        for path in _source_files():
+            with open(path, "r", encoding="utf-8") as fh:
+                compile(fh.read(), path, "exec")
         return True
     except (OSError, SyntaxError, ValueError):
         return False
@@ -966,7 +1160,9 @@ def relaunch_under_kmscon(env=None, ttyname=None, run=subprocess.run,
 # --------------------------------------------------------------------------- #
 
 class Dashboard:
-    def __init__(self) -> None:
+    def __init__(self, tracker=None) -> None:
+        # The tracker polls job stats on its own thread; a test passes a stub.
+        self.tracker = tracker if tracker is not None else gpujobs.JobTracker()
         self.cpu = CPUMonitor()
         self.mem = MemoryMonitor()
         self.disk = DiskMonitor()
@@ -974,19 +1170,25 @@ class Dashboard:
 
     def _layout(self) -> Layout:
         root = Layout()
+        jobs = self.tracker.snapshot()
         # The GPU section is the star: it gets the lion's share of the screen.
-        root.split_column(
-            Layout(name="header", size=3),
-            Layout(name="gpu", ratio=3),
+        # The Jobs row appears only while something is holding a GPU.
+        sections = [Layout(name="header", size=3), Layout(name="gpu", ratio=3)]
+        if jobs:
+            sections.append(Layout(name="jobs", size=jobs_panel_height(jobs)))
+        sections += [
             Layout(name="sys", ratio=1),
             Layout(name="io", ratio=1),
             Layout(name="footer", size=1),
-        )
+        ]
+        root.split_column(*sections)
         root["sys"].split_row(Layout(name="cpu", ratio=3), Layout(name="mem", ratio=2))
         root["io"].split_row(Layout(name="disk", ratio=1), Layout(name="net", ratio=1))
 
         root["header"].update(render_header())
-        root["gpu"].update(GPUMonitor.render())
+        root["gpu"].update(GPUMonitor.render(labels=self.tracker.labels()))
+        if jobs:
+            root["jobs"].update(render_jobs(jobs))
         root["cpu"].update(self.cpu.render())
         root["mem"].update(self.mem.render())
         root["disk"].update(self.disk.render())
@@ -1002,6 +1204,7 @@ class Dashboard:
         # because it runs in its own thread rather than in a signal handler.
         self._stop = False
         self._reexec = False
+        self.tracker.start()
 
         def _handle_signal(signum, frame):
             self._stop = True
@@ -1061,6 +1264,7 @@ class Dashboard:
             pass
         finally:
             self._stop = True
+            self.tracker.stop()
             key_stop.set()
             listener.join(timeout=0.5)
             if fd is not None and old_attrs is not None:
@@ -1100,7 +1304,7 @@ def _key_listener(stop: threading.Event) -> None:
                 return
 
 
-def export_frame(path: str, width: int = 160, height: int = 48) -> None:
+def export_frame(path: str, width: int = 160, height: int = 48, tracker=None) -> None:
     """Render one live frame and save it as SVG.
 
     Used for the README screenshot: the monitors poll for real, the sparkline
@@ -1108,11 +1312,17 @@ def export_frame(path: str, width: int = 160, height: int = 48) -> None:
     vector image instead of us photographing a terminal.
     """
     GPUMonitor._history.clear()
-    dashboard = Dashboard()
+    dashboard = Dashboard(tracker=tracker)
+    # Token rates are differences between two polls, so take one before the
+    # frames are drawn and one after, a real interval apart.
+    dashboard.tracker.discover()
+    dashboard.tracker.poll()
     layout = dashboard._layout()
     for _ in range(12):
         time.sleep(0.15)
         layout = dashboard._layout()
+    dashboard.tracker.poll()
+    layout = dashboard._layout()
 
     console = Console(
         record=True,

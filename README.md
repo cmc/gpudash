@@ -15,9 +15,19 @@ utilisation, P-state, SM/mem clocks, free VRAM, PCIe link (current vs max), and
 the top compute processes (PID, name, VRAM) holding each card. Cards that
 `nvidia-smi` cannot reach are shown as an error card instead of disappearing.
 
+**Jobs** — one row per model holding GPUs, so the cards answer "what is this
+box serving?" and not just "how busy is it?". For every GPU process gpudash
+walks up to the inference server that started it and shows the model name,
+engine, owning Docker container or systemd unit, the GPUs it spans and its
+uptime. For servers it can talk to, it adds live numbers: requests running and
+queued, prompt and generation tokens per second with a trend, time to first
+token, KV-cache fill and errors. The GPU cards name the model instead of the
+worker process. See [Jobs](#jobs) for what is supported.
+
 **CPU** — per-thread load: labelled bars on machines with up to 32 threads, a
-compact one-glyph-per-thread heatmap above that. Plus overall load and the load
-average.
+compact one-glyph-per-thread heatmap above that. Plus overall load, the load
+average, and the CPU temperature with a short trend (yellow from 80 °C, red
+from 90 °C) and the board's VRM temperatures when it reports them.
 
 **Memory** — RAM and swap bars, available / cache / buffers.
 
@@ -66,8 +76,8 @@ gpudash
 | `Ctrl-C` | quit |
 | `SIGTERM` | quits cleanly (`kill <pid>`) |
 
-The process re-execs itself when `gpudash.py` changes on disk, so a console left
-running always comes back with the latest deployed code.
+The process re-execs itself when `gpudash.py` or `gpujobs.py` changes on disk,
+so a console left running picks up a `git pull` by itself.
 
 ### Screenshot / CI export
 
@@ -79,6 +89,26 @@ That polls the real monitors, fills the sparkline history, and writes one frame
 as SVG with `rich`'s exporter. `GPUDASH_HOST` overrides the hostname printed in
 the header, which is useful when a screenshot should not show the real machine
 name.
+
+## Jobs
+
+Nothing to configure: jobs are discovered from the processes on the GPUs.
+
+| Engine | Recognised by | Model name from | Live stats from |
+| --- | --- | --- | --- |
+| vLLM | `vllm serve …` or `python -m vllm.entrypoints.openai.api_server` | `--served-model-name`, else the model argument | `/metrics` (on by default) |
+| llama.cpp | `llama-server …` | `--alias`, else the model file name | `/metrics` (start the server with `--metrics`) and `/slots` |
+| anything else | — | the script or binary name | — |
+
+Stats are read from `http://127.0.0.1:<port>` every 3 seconds on a background
+thread with a 1 second timeout, so a slow or stopped server shows `no stats`
+and never stalls the screen. The port comes from the server's `--port` flag; a
+container that publishes it under a different host port shows `no stats`.
+Container names need the `docker` CLI to be usable by the user running gpudash;
+without it the row shows a short container id.
+
+Columns that an engine does not report stay `—`: llama.cpp has no time to first
+token, KV-cache fill or error counter.
 
 ## Start it at boot
 
@@ -172,8 +202,9 @@ python3 -m pytest -q
 ```
 
 The suite covers the `nvidia-smi` parsers (including failure and partial
-output), each panel's rendering, the kmscon relaunch logic, and a smoke test of
-the full layout.
+output), job discovery and the vLLM and llama.cpp metrics parsers against
+captured output, each panel's rendering, the kmscon relaunch logic, and a smoke
+test of the full layout.
 
 ## License
 
