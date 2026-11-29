@@ -5,7 +5,7 @@ A full-screen terminal dashboard for NVIDIA GPU boxes, built with
 glance: what are my cards doing right now? The GPU section is the hero; CPU,
 memory, disks and network sit underneath. Refreshes once per second.
 
-![gpudash on a six-GPU inference box](docs/screenshot.svg)
+![gpudash on a six-GPU box: GPU cards, the Jobs panel with two models, CPU, memory, disks and network](docs/screenshot.svg)
 
 ## What it shows
 
@@ -82,7 +82,7 @@ so a console left running picks up a `git pull` by itself.
 ### Screenshot / CI export
 
 ```sh
-gpudash --export docs/screenshot.svg --width 160 --height 46
+gpudash --export docs/screenshot.svg --width 170 --height 52
 ```
 
 That polls the real monitors, fills the sparkline history, and writes one frame
