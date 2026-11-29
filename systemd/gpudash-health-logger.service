@@ -1,10 +1,11 @@
 [Unit]
-Description=NVIDIA GPU health/error logger (Xid/AER + periodic status)
+Description=gpudash GPU health/error logger (Xid/AER + periodic status)
 After=multi-user.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/gpudash/tools/gpu_health_logger.py
+# Replace /opt/gpudash with the path of your clone (see README).
+ExecStart=/usr/bin/python3 /opt/gpudash/tools/gpu_health_logger.py
 Restart=always
 RestartSec=5
 Nice=10

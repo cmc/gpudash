@@ -11,6 +11,7 @@ Quit with `q` or Ctrl-C.
 from __future__ import annotations
 
 import argparse
+import glob
 import io
 import os
 import re
@@ -821,6 +822,146 @@ def _reexec_self() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Console resolution
+#
+# On some server boards (a BMC's ASPEED VGA output, for instance) the kernel
+# console cannot change mode at runtime: the monitor sends no EDID over the VGA
+# cable, so the kernel picks 1024x768 at boot and only a kernel boot option
+# could change that. kmscon is a userspace console that sets the display mode
+# itself, so on a bare virtual console the dashboard re-runs itself inside
+# kmscon at KMSCON_MODE. kmscon needs root (passwordless sudo); it runs the
+# dashboard as the original user and restarts it when it exits. If kmscon is
+# not installed or cannot start, the dashboard runs on the bare console.
+#
+#   GPUDASH_KMSCON_MODE       display mode to request   (default 1920x1200)
+#   GPUDASH_KMSCON_FONT_SIZE  console font size          (default 12)
+#   GPUDASH_NO_KMSCON=1       never relaunch under kmscon
+# --------------------------------------------------------------------------- #
+
+DEFAULT_KMSCON_MODE = "1920x1200"
+DEFAULT_KMSCON_FONT_SIZE = 12
+
+
+def kmscon_settings(env=None) -> tuple:
+    """(mode, font size) for the console, from the environment or the defaults."""
+    env = os.environ if env is None else env
+    mode = env.get("GPUDASH_KMSCON_MODE") or DEFAULT_KMSCON_MODE
+    try:
+        font_size = int(env.get("GPUDASH_KMSCON_FONT_SIZE") or DEFAULT_KMSCON_FONT_SIZE)
+    except ValueError:
+        font_size = DEFAULT_KMSCON_FONT_SIZE
+    return mode, font_size
+
+
+KMSCON_MODE, KMSCON_FONT_SIZE = kmscon_settings()
+KMSCON_ENV_FLAG = "GPUDASH_IN_KMSCON"
+KMSCON_OPT_OUT = "GPUDASH_NO_KMSCON"
+
+
+def console_vt(ttyname: Optional[str]) -> Optional[str]:
+    """Return "ttyN" for a Linux virtual console device, otherwise None."""
+    match = re.fullmatch(r"/dev/(tty[0-9]+)", ttyname or "")
+    return match.group(1) if match else None
+
+
+def kmscon_command(vt: str, user: str, home: str, python: str, script: str,
+                   kmscon: str, runuser: str) -> list:
+    return [
+        "sudo", "-n", kmscon, f"--vt={vt}", "--switchvt",
+        "--no-use-original-mode", "--mode", KMSCON_MODE,
+        "--font-size", str(KMSCON_FONT_SIZE),
+        "--login", "--",
+        runuser, "-u", user, "--",
+        "/usr/bin/env", f"{KMSCON_ENV_FLAG}=1", f"HOME={home}", f"USER={user}",
+        f"LOGNAME={user}", f"LANG={os.environ.get('LANG', 'C.UTF-8')}",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        python, script,
+    ]
+
+
+def _sudo_write(path: str, value: str) -> None:
+    try:
+        subprocess.run(["sudo", "-n", "tee", path], input=value, text=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def ensure_mode_listed(mode: str, drm_root: str = "/sys/class/drm", write=_sudo_write,
+                       sleep=time.sleep, attempts: int = 10) -> bool:
+    """Re-probe connected outputs until each one offers `mode`.
+
+    At boot a BMC display transmitter may be probed before it can answer, and
+    the kernel then offers only its generic list, which stops at 1024x768.
+    kmscon falls back to that size when the requested mode is missing.
+    Writing "detect" to the connector's status file probes it again.
+    """
+    def missing() -> list:
+        found = []
+        for status_path in sorted(glob.glob(os.path.join(drm_root, "card*-*", "status"))):
+            connector = os.path.dirname(status_path)
+            try:
+                with open(status_path) as fh:
+                    if fh.read().strip() != "connected":
+                        continue
+                with open(os.path.join(connector, "modes")) as fh:
+                    if mode in fh.read().split():
+                        continue
+            except OSError:
+                continue
+            found.append(status_path)
+        return found
+
+    for _ in range(attempts):
+        pending = missing()
+        if not pending:
+            return True
+        for status_path in pending:
+            write(status_path, "detect")
+        sleep(0.5)
+    return not missing()
+
+
+def _stdin_ttyname() -> Optional[str]:
+    try:
+        return os.ttyname(sys.stdin.fileno())
+    except (OSError, ValueError):
+        return None
+
+
+def relaunch_under_kmscon(env=None, ttyname=None, run=subprocess.run,
+                          which=shutil.which, prepare=None) -> bool:
+    """Run the dashboard inside kmscon. True means kmscon ran and we should exit."""
+    env = os.environ if env is None else env
+    if env.get(KMSCON_ENV_FLAG) or env.get(KMSCON_OPT_OUT, "").lower() in ("1", "true", "yes"):
+        return False
+    vt = console_vt(ttyname if ttyname is not None else _stdin_ttyname())
+    kmscon, runuser, sudo = which("kmscon"), which("runuser"), which("sudo")
+    if vt is None or not (kmscon and runuser and sudo):
+        return False
+    user = env.get("USER") or env.get("LOGNAME") or ""
+    home = env.get("HOME") or os.path.expanduser("~")
+    if not user:
+        return False
+    cmd = kmscon_command(vt, user=user, home=home, python=sys.executable,
+                         script=_source_path(), kmscon=kmscon, runuser=runuser)
+    if prepare is None:
+        ensure_mode_listed(KMSCON_MODE)
+    else:
+        prepare()
+    try:
+        result = run(cmd)
+    except OSError as exc:
+        print(f"gpudash: kmscon failed to start: {exc}", file=sys.stderr)
+        return False
+    if result.returncode != 0:
+        print(f"gpudash: kmscon exited with {result.returncode}; "
+              "using the plain console", file=sys.stderr)
+        return False
+    return True
+
+
+# --------------------------------------------------------------------------- #
 # Dashboard
 # --------------------------------------------------------------------------- #
 
@@ -892,7 +1033,7 @@ class Dashboard:
             return self._stop or key_stop.is_set()
 
         src_mtime = _source_mtime()
-        reload_enabled = os.environ.get("GODMON_NO_RELOAD", "").lower() not in ("1", "true", "yes")
+        reload_enabled = os.environ.get("GPUDASH_NO_RELOAD", "").lower() not in ("1", "true", "yes")
 
         try:
             with Live(self._layout(), screen=True, refresh_per_second=4,
@@ -934,10 +1075,12 @@ class Dashboard:
 
 
 def _key_listener(stop: threading.Event) -> None:
-    """Set the stop event when the user presses q. No-op without a TTY.
+    """Set the stop event when the user presses q or the terminal goes away.
 
     The terminal is already in cbreak mode (set centrally in Dashboard.run),
-    so this only needs to read single keypresses.
+    so this only needs to read single keypresses. A closed terminal (for
+    example when kmscon exits) reads as end of input; stopping then keeps the
+    dashboard from running on with no screen.
     """
     if not sys.stdin.isatty():
         return
@@ -945,13 +1088,14 @@ def _key_listener(stop: threading.Event) -> None:
         try:
             r, _, _ = select.select([sys.stdin], [], [], 0.25)
         except (OSError, ValueError):
+            stop.set()
             return
         if r:
             try:
                 ch = sys.stdin.read(1)
             except (OSError, ValueError):
-                return
-            if ch in ("q", "Q"):
+                ch = ""
+            if ch in ("q", "Q", ""):
                 stop.set()
                 return
 
@@ -1001,6 +1145,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         export_frame(args.export, args.width, args.height)
         return
 
+    if relaunch_under_kmscon():
+        return
     if shutil.get_terminal_size((0, 0)).columns == 0:
         print("gpudash needs a real terminal (a TTY).", file=sys.stderr)
         sys.exit(1)

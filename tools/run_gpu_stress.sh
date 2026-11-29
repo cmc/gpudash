@@ -17,6 +17,12 @@ set -euo pipefail
 
 GPU="${1:?usage: run_gpu_stress.sh <gpu_index> [minutes]}"
 MIN="${2:-15}"
+
+# STRESS_IMAGE may be set in the environment or in the local settings file.
+ENV_FILE="${GPUDASH_ENV_FILE:-$HOME/.config/gpudash/env}"
+if [ -z "${STRESS_IMAGE:-}" ] && [ -f "$ENV_FILE" ]; then
+    STRESS_IMAGE="$(sed -n 's/^STRESS_IMAGE=//p' "$ENV_FILE" | tail -n 1)"
+fi
 IMAGE="${STRESS_IMAGE:-vllm/vllm-openai:latest}"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 

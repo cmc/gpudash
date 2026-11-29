@@ -80,14 +80,56 @@ as SVG with `rich`'s exporter. `GPUDASH_HOST` overrides the hostname printed in
 the header, which is useful when a screenshot should not show the real machine
 name.
 
-## Start it on the console
+## Start it at boot
 
-`auto-start.sh` takes over tty1–tty6 after login and does nothing over SSH or in
-a GUI terminal. Put this at the end of `~/.bashrc`:
+For a box with a monitor attached, three pieces make the dashboard come up on
+the physical console by itself:
 
-```sh
-[ -f "$HOME/gpudash/auto-start.sh" ] && source "$HOME/gpudash/auto-start.sh"
-```
+1. **Autologin on tty1.** Create
+   `/etc/systemd/system/getty@tty1.service.d/autologin.conf` (replace `USER`):
+
+   ```ini
+   [Service]
+   ExecStart=
+   ExecStart=-/usr/sbin/agetty --autologin USER --noreset --noclear - ${TERM}
+   ```
+
+   then `sudo systemctl daemon-reload`.
+
+2. **`auto-start.sh` from `~/.bashrc`.** Put this at the end:
+
+   ```sh
+   [ -f "$HOME/gpudash/auto-start.sh" ] && source "$HOME/gpudash/auto-start.sh"
+   ```
+
+   It hands tty1 to the dashboard and does nothing over SSH, in a GUI terminal,
+   or on tty2–tty6, so remote sessions and the other consoles stay normal
+   shells.
+
+3. **Optional: a full-resolution console with kmscon.** On some server boards
+   (a BMC's ASPEED VGA output, for instance) the monitor sends no EDID, so the
+   kernel console is stuck at 1024x768. When gpudash starts on a bare virtual
+   console and [kmscon](https://github.com/kmscon/kmscon) is installed, it
+   re-runs itself inside kmscon at the configured mode. This needs passwordless
+   `sudo` for `kmscon` and `tee`. kmscon restarts the dashboard when it exits,
+   so `q` brings it straight back; if kmscon is missing or fails, the dashboard
+   runs on the plain console.
+
+## Configuration
+
+Everything works without configuration. Machine-specific settings go in
+`~/.config/gpudash/env` (see [`config.env.example`](config.env.example)), which
+`auto-start.sh` reads on tty1, or in the environment:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `GPUDASH_KMSCON_MODE` | `1920x1200` | Display mode requested from kmscon |
+| `GPUDASH_KMSCON_FONT_SIZE` | `12` | kmscon font size |
+| `GPUDASH_NO_KMSCON` | unset | `1` keeps the kernel console as it is |
+| `GPUDASH_HOST` | hostname | Name shown in the header |
+| `GPUDASH_NO_RELOAD` | unset | `1` disables the re-exec on source change |
+| `GPUDASH_ENV_FILE` | `~/.config/gpudash/env` | Where the settings file lives |
+| `STRESS_IMAGE` | `vllm/vllm-openai:latest` | Image for `tools/run_gpu_stress.sh` |
 
 ## GPU health logger
 
@@ -101,20 +143,27 @@ correlated with what the cards were doing just before:
   P-state / PCIe / throttle / ECC snapshot
 
 ```sh
-sudo cp systemd/gpudash-health-logger.service /etc/systemd/system/
+# from the clone; the sed points the unit at this checkout
+sed "s#/opt/gpudash#$PWD#" systemd/gpudash-health-logger.service \
+  | sudo tee /etc/systemd/system/gpudash-health-logger.service >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl enable --now gpudash-health-logger
 ```
 
-The unit uses systemd's `%h` for the home directory, so it works for any user;
-edit `ExecStart` if the clone lives somewhere else. Override the paths with
-`GPU_HEALTH_DIR` and the interval with `GPU_HEALTH_INTERVAL`.
+It runs as root, because it reads the kernel log. Override the log directory
+with `GPU_HEALTH_DIR` and the interval with `GPU_HEALTH_INTERVAL`.
 
-## Load generator
+## Stress test
 
-`tools/gpu_stress.py` (and `tools/run_gpu_stress.sh`) put a controllable load
-on the cards so you can watch gpudash react — useful for checking fan curves
-and for reproducing a thermal event.
+`tools/gpu_stress.py` shakes out intermittent GPU and PCIe faults on one card:
+large bf16 matmuls checked bit for bit against a reference, pinned
+host↔device copies verified byte for byte on their own CUDA stream, and, in
+the `heavy` profile, a VRAM fill whose checksums are re-verified every
+iteration. It exits non-zero on any mismatch.
+
+`tools/run_gpu_stress.sh <gpu_index> [minutes]` runs it in a container that
+sees only that GPU (the card must be free). Run it next to the health logger so
+a kernel Xid or AER during the run is captured with timing.
 
 ## Tests
 
@@ -123,7 +172,8 @@ python3 -m pytest -q
 ```
 
 The suite covers the `nvidia-smi` parsers (including failure and partial
-output), each panel's rendering, and a smoke test of the full layout.
+output), each panel's rendering, the kmscon relaunch logic, and a smoke test of
+the full layout.
 
 ## License
 
