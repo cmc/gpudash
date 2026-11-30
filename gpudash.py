@@ -34,6 +34,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+import boardhealth
 import gpujobs
 
 REFRESH_SECONDS = 1.0
@@ -162,6 +163,22 @@ def human_rate(bytes_per_sec: float) -> str:
 # GPU
 # --------------------------------------------------------------------------- #
 
+def short_gpu_name(name: str) -> str:
+    """"NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition" ->
+    "RTX PRO 6000 Blackwell Max-Q", so the card title is not cut off."""
+    name = name.removeprefix("NVIDIA ")
+    return name.removesuffix(" Workstation Edition").removesuffix(" Server Edition")
+
+
+def total_gpu_power(gpus: list) -> Optional[tuple]:
+    """(draw, limit) in watts summed over the cards that report a draw."""
+    reporting = [g for g in gpus if g.get("power") is not None]
+    if not reporting:
+        return None
+    return (sum(g["power"] for g in reporting),
+            sum(g.get("power_limit") or 0.0 for g in reporting))
+
+
 class GPUMonitor:
     """Collects NVIDIA GPU stats via nvidia-smi.
 
@@ -173,29 +190,38 @@ class GPUMonitor:
     # Order matters: the first seven fields are the core, always-present set and
     # are relied on by the test-suite. Extra fields are only appended, never
     # reordered, so older/shorter output still parses correctly.
-    QUERY_FIELDS = (
+    QUERY_FIELDS_BASE = (
         "index,name,memory.used,memory.total,utilization.gpu,temperature.gpu,"
         "power.draw,power.limit,fan.speed,clocks.sm,utilization.memory,"
         "clocks.mem,pstate,pcie.link.gen.current,pcie.link.width.current,"
         "pcie.link.gen.max,pcie.link.width.max,uuid"
     )
+    # Drivers older than 535 call the throttle mask clocks_throttle_reasons and
+    # reject the whole query over one unknown field, so get_gpu_info falls back
+    # to the base set when this one fails.
+    QUERY_FIELDS = QUERY_FIELDS_BASE + ",pci.bus_id,clocks_event_reasons.active"
 
     # Per-GPU rolling history of util% and VRAM% for the sparkline trends.
     _history: dict = {}
     HISTORY_MAX = 400
+    last_gpus: list = []
 
     @staticmethod
     def get_gpu_info() -> Optional[list[dict]]:
-        try:
-            result = subprocess.run(
-                ["nvidia-smi", f"--query-gpu={GPUMonitor.QUERY_FIELDS}",
-                 "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=NVIDIA_SMI_TIMEOUT,
-            )
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
-            return None
+        result = None
+        for fields in (GPUMonitor.QUERY_FIELDS, GPUMonitor.QUERY_FIELDS_BASE):
+            try:
+                result = subprocess.run(
+                    ["nvidia-smi", f"--query-gpu={fields}",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=NVIDIA_SMI_TIMEOUT,
+                )
+            except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+                return None
+            if result.returncode == 0:
+                break
 
-        if result.returncode != 0:
+        if result is None or result.returncode != 0:
             return None
 
         output = (result.stdout or "").strip()
@@ -238,6 +264,11 @@ class GPUMonitor:
                 gpu["pcie_width_max"] = _to_int(parts[16])
             if len(parts) >= 18:
                 gpu["uuid"] = parts[17]
+            if len(parts) >= 19:
+                gpu["bus_id"] = parts[18]
+                gpu["aer"] = boardhealth.aer_counts(boardhealth.sysfs_bdf(parts[18]))
+            if len(parts) >= 20:
+                gpu["throttle"] = boardhealth.throttle_reasons(parts[19])
             gpus.append(gpu)
 
         return gpus or None
@@ -305,6 +336,7 @@ class GPUMonitor:
     @staticmethod
     def render(labels: Optional[dict] = None) -> Panel:
         gpus = GPUMonitor.get_gpu_info() or []
+        GPUMonitor.last_gpus = gpus  # the header sums their power
         failed = GPUMonitor.get_failed_gpus()
 
         if not gpus and not failed:
@@ -377,6 +409,30 @@ class GPUMonitor:
         padding = (0, 2) if compact else (1, 2)
         return Panel(Align.center(body, vertical="middle"), title=title,
                      title_align="left", border_style="red", padding=padding)
+
+    @staticmethod
+    def _health_line(gpu: dict) -> Optional[Text]:
+        """Throttle reason and PCIe errors (correctable/non-fatal/fatal since boot),
+        when the driver and sysfs report them."""
+        reasons = gpu.get("throttle")
+        aer = gpu.get("aer")
+        if reasons is None and aer is None:
+            return None
+        line = Text()
+        if reasons is not None:
+            line.append("Throttle ", style="grey62")
+            if not reasons:
+                line.append("none", style="green")
+            else:
+                serious = boardhealth.throttle_is_serious(reasons)
+                line.append(" ".join(reasons), style="bold red" if serious else "yellow")
+            line.append("    ")
+        if aer is not None:
+            style = ("bold red" if aer["fatal"] or aer["nonfatal"]
+                     else "yellow" if aer["corr"] else "green")
+            line.append("PCIe err ", style="grey62")
+            line.append(f"{aer['corr']}/{aer['nonfatal']}/{aer['fatal']}", style=style)
+        return line
 
     @staticmethod
     def _render_card(gpu: dict, apps: dict, compact: bool = False,
@@ -458,6 +514,7 @@ class GPUMonitor:
             kv("Free", f"{total - used:.1f}GB", "green"),
             kv("PCIe", pcie, "grey78"),
         )
+        health = GPUMonitor._health_line(gpu)
 
         # Top processes using this GPU.
         procs = apps.get(gpu.get("uuid", ""), [])
@@ -481,13 +538,14 @@ class GPUMonitor:
 
         title = Text()
         title.append(f" {gpu['index']} ", style="bold black on bright_cyan")
-        title.append(f"  {gpu['name']}", style="bold white")
+        title.append(f"  {short_gpu_name(gpu['name'])}", style="bold white")
 
+        health_lines = [health] if health is not None else []
         if compact:
-            body = Group(bars, stats, proc_tab)
+            body = Group(bars, stats, *health_lines, proc_tab)
             padding = (0, 2)
         else:
-            body = Group(bars, Text(""), stats, Text(""), proc_tab)
+            body = Group(bars, Text(""), stats, *health_lines, Text(""), proc_tab)
             padding = (1, 2)
         return Panel(body, title=title, title_align="left",
                      border_style="bright_blue", padding=padding)
@@ -793,7 +851,7 @@ class CPUMonitor:
 
 class MemoryMonitor:
     @staticmethod
-    def render() -> Panel:
+    def render(dimms: Optional[list] = None) -> Panel:
         mem = psutil.virtual_memory()
         swap = psutil.swap_memory()
         gib = 1024 ** 3
@@ -821,7 +879,16 @@ class MemoryMonitor:
         detail.append(f"   cache {cached/gib:.1f}G", style="grey70")
         detail.append(f"   buf {buffers/gib:.1f}G", style="grey70")
 
-        return Panel(Group(t, Text(""), detail),
+        lines = [t, Text(""), detail]
+        temps = [value for _, value in dimms or []]
+        if temps:
+            low, high = min(temps), max(temps)
+            dimm = Text()
+            dimm.append(f"DIMM {low:.0f}-{high:.0f}°C", style=cpu_temp_color(high))
+            dimm.append(f"   {len(temps)} modules", style="grey62")
+            lines += [Text(""), dimm]
+
+        return Panel(Group(*lines),
                      title="[bold cyan]Memory[/bold cyan]", title_align="left",
                      border_style="cyan", padding=(0, 1))
 
@@ -830,8 +897,19 @@ class MemoryMonitor:
 # Disk
 # --------------------------------------------------------------------------- #
 
+NVME_TEMP_WARN = 70.0
+NVME_TEMP_CRIT = 80.0
+
+
+def nvme_temps(sensors: dict) -> list:
+    """One composite temperature per NVMe drive, in the order the kernel lists them."""
+    return [r.current for r in sensors.get("nvme", [])
+            if r.label == "Composite" and _plausible(r.current)]
+
+
 class DiskMonitor:
-    def __init__(self) -> None:
+    def __init__(self, read_sensors=_read_sensors) -> None:
+        self._read_sensors = read_sensors
         self._prev_io = None
         self._prev_time = None
 
@@ -842,11 +920,14 @@ class DiskMonitor:
         table.add_column(no_wrap=True)                          # bar
         table.add_column(justify="right", style="grey70", no_wrap=True)  # sizes
 
+        # One row per device: a filesystem mounted at several places (for
+        # example /data bind-mounted over /var/lib/docker) would repeat its row.
         seen = set()
         for part in psutil.disk_partitions(all=False):
-            if part.mountpoint in seen:
+            device = part.device if part.device.startswith("/dev/") else None
+            if part.mountpoint in seen or (device and device in seen):
                 continue
-            seen.add(part.mountpoint)
+            seen.update(filter(None, (device, part.mountpoint)))
             try:
                 usage = psutil.disk_usage(part.mountpoint)
             except (PermissionError, OSError):
@@ -858,10 +939,29 @@ class DiskMonitor:
                          style=pct_color(pct, 80, 92))
             table.add_row(mp, bar, sizes)
 
+        lines = [table]
         io_line = self._io_line()
-        body = Group(table, Text(""), io_line) if io_line else table
-        return Panel(body, title="[bold cyan]Disks[/bold cyan]", title_align="left",
+        if io_line:
+            lines += [Text(""), io_line]
+        temps_line = self._temps_line()
+        if temps_line:
+            lines.append(temps_line)
+        return Panel(Group(*lines), title="[bold cyan]Disks[/bold cyan]", title_align="left",
                      border_style="cyan", padding=(0, 1))
+
+    def _temps_line(self) -> Optional[Text]:
+        try:
+            temps = nvme_temps(self._read_sensors() or {})
+        except Exception:  # noqa: BLE001 - a flaky sensor must not break the panel
+            return None
+        if not temps:
+            return None
+        line = Text("NVMe", style="grey70")
+        for temp in temps:
+            style = ("bold red" if temp >= NVME_TEMP_CRIT
+                     else "yellow" if temp >= NVME_TEMP_WARN else "green")
+            line.append(f" {temp:.0f}°", style=style)
+        return line
 
     def _io_line(self) -> Optional[Text]:
         io = psutil.disk_io_counters()
@@ -933,10 +1033,59 @@ class NetworkMonitor:
 
 
 # --------------------------------------------------------------------------- #
+# Cooling: fans and PCIe slot temperatures from the board's BMC
+# --------------------------------------------------------------------------- #
+
+SLOT_TEMP_WARN = 75.0
+SLOT_TEMP_CRIT = 85.0
+
+
+def _sensor_grid(cells: list, per_row: int = 3) -> Table:
+    grid = Table.grid(expand=True, padding=(0, 2))
+    for _ in range(per_row):
+        grid.add_column(ratio=1, no_wrap=True)
+    for i in range(0, len(cells), per_row):
+        row = cells[i:i + per_row]
+        grid.add_row(*(row + [Text("")] * (per_row - len(row))))
+    return grid
+
+
+def render_cooling(board: dict) -> Optional[Panel]:
+    """Fan speeds and slot temperatures, or None when the board reports neither."""
+    fans, slots = board.get("fans") or [], board.get("slots") or []
+    if not fans and not slots:
+        return None
+    lines: list = []
+    if fans:
+        cells = []
+        for name, rpm in fans:
+            cell = Text(f"{name.removesuffix('_FAN')} ", style="grey62")
+            if rpm == 0:
+                cell.append("0 stopped", style="bold yellow")
+            else:
+                cell.append(f"{rpm}", style="bold cyan")
+            cells.append(cell)
+        lines += [Text("Fans RPM", style="bold grey85"), _sensor_grid(cells)]
+    if slots:
+        cells = []
+        for name, temp in slots:
+            style = ("bold red" if temp >= SLOT_TEMP_CRIT
+                     else "yellow" if temp >= SLOT_TEMP_WARN else "green")
+            cell = Text(f"{name} ", style="grey62")
+            cell.append(f"{temp:.0f}°", style=style)
+            cells.append(cell)
+        if lines:
+            lines.append(Text(""))
+        lines += [Text("PCIe slots °C", style="bold grey85"), _sensor_grid(cells)]
+    return Panel(Group(*lines), title="[bold cyan]Cooling[/bold cyan]", title_align="left",
+                 border_style="cyan", padding=(0, 1))
+
+
+# --------------------------------------------------------------------------- #
 # Header / footer
 # --------------------------------------------------------------------------- #
 
-def render_header() -> Panel:
+def render_header(gpu_power: Optional[tuple] = None, xids: Optional[int] = None) -> Panel:
     # GPUDASH_HOST lets a screenshot or a container label the machine without
     # renaming it; the real hostname is the default.
     hostname = os.environ.get("GPUDASH_HOST") or os.uname().nodename
@@ -952,6 +1101,14 @@ def render_header() -> Panel:
     left.append(f"  {hostname}", style="bold cyan")
 
     right = Text()
+    if gpu_power is not None:
+        draw, limit = gpu_power
+        pct = draw / limit * 100.0 if limit else 0.0
+        right.append(f"GPU {draw:.0f}/{limit:.0f} W", style="bold " + pct_color(pct, 80, 95))
+        right.append("    ")
+    if xids is not None:
+        right.append(f"Xid {xids}", style="bold red" if xids else "green")
+        right.append("    ")
     right.append(f"up {days}d {hours}h {minutes}m", style="grey70")
     right.append("    ")
     right.append(now.strftime("%Y-%m-%d %H:%M:%S"), style="bold white")
@@ -982,7 +1139,8 @@ def _source_path() -> str:
 
 def _source_files() -> list:
     """Every file whose change should restart the dashboard."""
-    return [_source_path(), os.path.abspath(gpujobs.__file__)]
+    return [_source_path(), os.path.abspath(gpujobs.__file__),
+            os.path.abspath(boardhealth.__file__)]
 
 
 def _source_mtime() -> float:
@@ -1160,9 +1318,11 @@ def relaunch_under_kmscon(env=None, ttyname=None, run=subprocess.run,
 # --------------------------------------------------------------------------- #
 
 class Dashboard:
-    def __init__(self, tracker=None) -> None:
-        # The tracker polls job stats on its own thread; a test passes a stub.
+    def __init__(self, tracker=None, board=None) -> None:
+        # The tracker polls job stats on its own thread, and the board poller
+        # reads IPMI and the kernel log on another; a test passes stubs.
         self.tracker = tracker if tracker is not None else gpujobs.JobTracker()
+        self.board = board if board is not None else boardhealth.BoardPoller()
         self.cpu = CPUMonitor()
         self.mem = MemoryMonitor()
         self.disk = DiskMonitor()
@@ -1182,17 +1342,26 @@ class Dashboard:
             Layout(name="footer", size=1),
         ]
         root.split_column(*sections)
+        board = self.board.snapshot()
+        cooling = render_cooling(board)
         root["sys"].split_row(Layout(name="cpu", ratio=3), Layout(name="mem", ratio=2))
-        root["io"].split_row(Layout(name="disk", ratio=1), Layout(name="net", ratio=1))
+        io_row = [Layout(name="disk", ratio=1), Layout(name="net", ratio=1)]
+        if cooling is not None:
+            io_row.append(Layout(name="cooling", ratio=1))
+        root["io"].split_row(*io_row)
 
-        root["header"].update(render_header())
+        # The GPU panel runs nvidia-smi; the header sums the power it read.
         root["gpu"].update(GPUMonitor.render(labels=self.tracker.labels()))
+        root["header"].update(render_header(total_gpu_power(GPUMonitor.last_gpus),
+                                            board.get("xids")))
         if jobs:
             root["jobs"].update(render_jobs(jobs))
         root["cpu"].update(self.cpu.render())
-        root["mem"].update(self.mem.render())
+        root["mem"].update(self.mem.render(dimms=board.get("dimms")))
         root["disk"].update(self.disk.render())
         root["net"].update(self.net.render())
+        if cooling is not None:
+            root["cooling"].update(cooling)
         root["footer"].update(Align.center(render_footer()))
         return root
 
@@ -1205,6 +1374,7 @@ class Dashboard:
         self._stop = False
         self._reexec = False
         self.tracker.start()
+        self.board.start()
 
         def _handle_signal(signum, frame):
             self._stop = True
@@ -1265,6 +1435,7 @@ class Dashboard:
         finally:
             self._stop = True
             self.tracker.stop()
+            self.board.stop()
             key_stop.set()
             listener.join(timeout=0.5)
             if fd is not None and old_attrs is not None:
@@ -1315,6 +1486,7 @@ def export_frame(path: str, width: int = 160, height: int = 48, tracker=None) ->
     dashboard = Dashboard(tracker=tracker)
     # Token rates are differences between two polls, so take one before the
     # frames are drawn and one after, a real interval apart.
+    dashboard.board.refresh()
     dashboard.tracker.discover()
     dashboard.tracker.poll()
     layout = dashboard._layout()

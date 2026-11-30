@@ -21,7 +21,7 @@ test = ["pytest>=8"]
 gpudash = "gpudash:main"
 
 [tool.setuptools]
-py-modules = ["gpudash", "gpujobs"]
+py-modules = ["gpudash", "gpujobs", "boardhealth"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

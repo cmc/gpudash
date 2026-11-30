@@ -12,8 +12,12 @@ memory, disks and network sit underneath. Refreshes once per second.
 **NVIDIA GPUs** — one card per GPU: utilisation and VRAM bars with trend
 sparklines, power draw against the limit, temperature, fan, memory-bus
 utilisation, P-state, SM/mem clocks, free VRAM, PCIe link (current vs max), and
-the top compute processes (PID, name, VRAM) holding each card. Cards that
-`nvidia-smi` cannot reach are shown as an error card instead of disappearing.
+the top compute processes (PID, name, VRAM) holding each card. Each card also
+shows why its clocks are held back (`pwr cap` in yellow; thermal or hardware
+slowdown in red) and its PCIe AER error counts since boot, as
+correctable/non-fatal/fatal. Cards that `nvidia-smi` cannot reach are shown as
+an error card instead of disappearing. The header adds the total GPU power
+against the summed limits and the number of NVIDIA Xid events this boot.
 
 **Jobs** — one row per model holding GPUs, so the cards answer "what is this
 box serving?" and not just "how busy is it?". For every GPU process gpudash
@@ -29,9 +33,16 @@ compact one-glyph-per-thread heatmap above that. Plus overall load, the load
 average, and the CPU temperature with a short trend (yellow from 80 °C, red
 from 90 °C) and the board's VRM temperatures when it reports them.
 
-**Memory** — RAM and swap bars, available / cache / buffers.
+**Memory** — RAM and swap bars, available / cache / buffers, and the DIMM
+temperature range when the board's BMC reports it.
 
-**Disks** — every mount with a usage bar and live read/write throughput.
+**Disks** — one row per device with a usage bar (a filesystem mounted in
+several places is listed once), live read/write throughput, and NVMe
+temperatures.
+
+**Cooling** — fan and pump speeds and PCIe slot temperatures from the board's
+BMC through `ipmitool sdr`, read every 10 seconds. A fan reading 0 RPM is
+flagged as stopped. The panel only appears when the BMC answers.
 
 **Network** — live down/up rates, session totals, and the interfaces in use.
 
@@ -45,6 +56,10 @@ visible from across the room.
 - `nvidia-smi` in `PATH` for the GPU panel; without it the panel says
   "no NVIDIA GPUs detected" and the rest still works
 - Linux, macOS, or any Unix with a real terminal. The GPU panel is NVIDIA-only.
+- Optional: `ipmitool` and a BMC for the Cooling panel and DIMM temperatures,
+  and `journalctl` for the Xid count. Both need root, so gpudash runs them
+  through `sudo -n`; without passwordless sudo they are left out. The Xid
+  search runs once a minute because it scans this boot's kernel log.
 
 ## Install
 

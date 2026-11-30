@@ -1,0 +1,72 @@
++VCORE_0         | 0.94 Volts        | ok
++VCORE_1         | 0.94 Volts        | ok
++VSOC            | 0.89 Volts        | ok
++VDDIO           | 1.10 Volts        | ok
++VDD_11_S3       | 1.11 Volts        | ok
++CHIPSET_1.8V    | 1.87 Volts        | ok
++CHIPSET_1.05V   | 1.07 Volts        | ok
++12V             | 12 Volts          | ok
++5V              | 5.06 Volts        | ok
++3.3V            | 3.28 Volts        | ok
++5VSB            | 5.04 Volts        | ok
++3.3VSB          | 3.28 Volts        | ok
+VBAT             | 3.06 Volts        | ok
+CPU Package Temp | 50 degrees C      | ok
+TR1 Temperature  | no reading        | ns
+LAN Temp         | 44 degrees C      | ok
+DIMMA1_Temp      | 39 degrees C      | ok
+DIMMB1_Temp      | 41 degrees C      | ok
+DIMMC1_Temp      | 41 degrees C      | ok
+DIMMD1_Temp      | 39 degrees C      | ok
+DIMME1_Temp      | 38 degrees C      | ok
+DIMMF1_Temp      | 40 degrees C      | ok
+DIMMG1_Temp      | 40 degrees C      | ok
+DIMMH1_Temp      | 37 degrees C      | ok
+PCIE01 Temp      | 29 degrees C      | ok
+PCIE02 Temp      | 30 degrees C      | ok
+PCIE03 Temp      | 66 degrees C      | ok
+PCIE04 Temp      | 69 degrees C      | ok
+PCIE05 Temp      | 69 degrees C      | ok
+PCIE06 Temp      | no reading        | ns
+PCIE07 Temp      | 68 degrees C      | ok
+CPU_FAN          | 840 RPM           | ok
+CPU_OPT          | 1560 RPM          | ok
+CHA_FAN1         | 1800 RPM          | ok
+CHA_FAN2         | disabled          | ns
+CHA_FAN3         | 2160 RPM          | ok
+CHA_FAN4         | disabled          | ns
+CHA_FAN5         | disabled          | ns
+W_PUMP+          | 3360 RPM          | ok
+USB4_FAN         | 4560 RPM          | ok
+VRME_HS_FAN      | 0 RPM             | ok
+VRMW_HS_FAN      | 0 RPM             | ok
+M.2_FAN          | 4320 RPM          | ok
+PSU1 Power In    | no reading        | ns
+PSU2 Power In    | no reading        | ns
+PSU1 Power Out   | no reading        | ns
+PSU2 Power Out   | no reading        | ns
+PSU1 Temp        | no reading        | ns
+PSU2 Temp        | no reading        | ns
+PSU1 Voltage     | no reading        | ns
+PSU2 Voltage     | no reading        | ns
+PSU1 FAN         | no reading        | ns
+PSU2 FAN         | no reading        | ns
+PSU1 Current     | no reading        | ns
+PSU2 Current     | no reading        | ns
+PSU1 Slow FAN1   | Not Readable      | ns
+PSU2 Slow FAN1   | Not Readable      | ns
+PSU1 AC Lost     | Not Readable      | ns
+PSU2 AC Lost     | Not Readable      | ns
+PSU1 Over Temp   | Not Readable      | ns
+PSU2 Over Temp   | Not Readable      | ns
+PSU1 Detect      | 0x02              | ok
+PSU2 Detect      | 0x02              | ok
+PSU1 Over Curr   | Not Readable      | ns
+PSU2 Over Curr   | Not Readable      | ns
+CPU_ECC          | 0x40              | ok
+Memory_Train_ERR | 0x00              | ok
+BIOS OOB         | 0x00              | ok
+CPU_Hardware     | 0x00              | ok
+Mem_Hardware     | 0x00              | ok
+PCIE_Hardware    | 0x00              | ok
+Watchdog2        | 0x00              | ok
