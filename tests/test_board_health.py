@@ -108,6 +108,59 @@ def test_kernel_log_unreadable_is_none():
     assert bh._read_kernel_log(run=lambda cmd, **kw: _completed(4)) is None
 
 
+class _Journal:
+    """A fake ``run``: what an unprivileged user sees, and what sudo sees."""
+
+    def __init__(self, visible_without_sudo, xid_lines="", probe_error=None):
+        self.visible = visible_without_sudo
+        self.xid_lines = xid_lines
+        self.probe_error = probe_error
+        self.calls = []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(list(cmd))
+        via_sudo = cmd[:2] == ["sudo", "-n"]
+        is_probe = "--grep" not in cmd
+        if is_probe:
+            if self.probe_error:
+                raise self.probe_error
+            return _completed(0, "kernel: Linux version 6.x\n" if self.visible else "")
+        if not via_sudo and not self.visible:
+            return _completed(1)  # silently nothing: looks exactly like "no Xid"
+        return _completed(0 if self.xid_lines else 1, self.xid_lines)
+
+
+def test_kernel_log_is_read_without_sudo_when_the_user_can_see_it(monkeypatch):
+    monkeypatch.setattr(bh.os, "geteuid", lambda: 1000)
+    run = _Journal(visible_without_sudo=True, xid_lines="NVRM: Xid (PCI:0000:01:00): 79\n")
+    assert bh.count_xids(bh._read_kernel_log(run=run)) == 1
+    assert not any(cmd[0] == "sudo" for cmd in run.calls)
+
+
+def test_kernel_log_falls_back_to_sudo_when_the_user_sees_nothing(monkeypatch):
+    """Without journal access the plain read is silently empty, which must not
+    be reported as zero Xid events."""
+    monkeypatch.setattr(bh.os, "geteuid", lambda: 1000)
+    run = _Journal(visible_without_sudo=False, xid_lines="NVRM: Xid (PCI:0000:01:00): 79\n")
+    assert bh.count_xids(bh._read_kernel_log(run=run)) == 1
+    assert run.calls[-1][:3] == ["sudo", "-n", "journalctl"]
+
+
+def test_kernel_log_falls_back_to_sudo_when_the_probe_fails(monkeypatch):
+    monkeypatch.setattr(bh.os, "geteuid", lambda: 1000)
+    run = _Journal(visible_without_sudo=True, probe_error=OSError("no journalctl"))
+    bh._read_kernel_log(run=run)
+    assert run.calls[-1][:2] == ["sudo", "-n"]
+
+
+def test_root_reads_the_kernel_log_directly(monkeypatch):
+    monkeypatch.setattr(bh.os, "geteuid", lambda: 0)
+    run = _Journal(visible_without_sudo=True)
+    assert bh._read_kernel_log(run=run) == ""
+    assert run.calls == [["journalctl", "-k", "-b", "--no-pager", "-o", "cat",
+                          "--grep", "NVRM: Xid"]]
+
+
 # -- poller -------------------------------------------------------------------
 
 def test_poller_refresh_collects_board_and_xids():

@@ -57,9 +57,19 @@ visible from across the room.
   "no NVIDIA GPUs detected" and the rest still works
 - Linux, macOS, or any Unix with a real terminal. The GPU panel is NVIDIA-only.
 - Optional: `ipmitool` and a BMC for the Cooling panel and DIMM temperatures,
-  and `journalctl` for the Xid count. Both need root, so gpudash runs them
-  through `sudo -n`; without passwordless sudo they are left out. The Xid
-  search runs once a minute because it scans this boot's kernel log.
+  and `journalctl` for the Xid count. The Xid search runs once a minute
+  because it scans this boot's kernel log.
+  - `ipmitool sdr` needs root, so gpudash runs it through `sudo -n`. Without
+    full passwordless sudo, one narrow rule is enough (in
+    `/etc/sudoers.d/gpudash`, mode 440, replace `USER`):
+
+    ```
+    USER ALL=(root) NOPASSWD: /usr/bin/ipmitool sdr
+    ```
+
+  - The kernel log is read without sudo when the user can see it (members of
+    `adm` or `systemd-journal`), and through `sudo -n` otherwise.
+  - Whatever cannot be read is left out; the rest of the dashboard works.
 
 ## Install
 

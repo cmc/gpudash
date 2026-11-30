@@ -141,10 +141,36 @@ def _read_sdr(run=subprocess.run) -> Optional[str]:
     return _run_privileged(["ipmitool", "sdr"], run=run)
 
 
+_KERNEL_LOG = ["journalctl", "-k", "-b", "--no-pager", "-o", "cat"]
+
+
+def _kernel_log_visible(run=subprocess.run) -> bool:
+    """True when this user can read the kernel journal without sudo.
+
+    Members of ``adm`` or ``systemd-journal`` can. Everyone else gets an empty
+    result with no error, which is indistinguishable from "no Xid events", so
+    ask for one line that is always there before trusting an unprivileged read.
+    """
+    try:
+        result = run(_KERNEL_LOG + ["-n", "1"], capture_output=True, text=True,
+                     timeout=COMMAND_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and bool((result.stdout or "").strip())
+
+
 def _read_kernel_log(run=subprocess.run) -> Optional[str]:
     # journalctl --grep exits 1 when no line matches: zero Xid events.
-    return _run_privileged(["journalctl", "-k", "-b", "--no-pager", "-o", "cat",
-                            "--grep", "NVRM: Xid"], run=run, ok_codes=(0, 1))
+    cmd = _KERNEL_LOG + ["--grep", "NVRM: Xid"]
+    if os.geteuid() != 0 and _kernel_log_visible(run):
+        # No sudo needed, and sudo rules cannot express this command anyway on
+        # sudo-rs, which will not match an argument containing a space.
+        try:
+            result = run(cmd, capture_output=True, text=True, timeout=COMMAND_TIMEOUT)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return (result.stdout or "") if result.returncode in (0, 1) else None
+    return _run_privileged(cmd, run=run, ok_codes=(0, 1))
 
 
 class BoardPoller:
